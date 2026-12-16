@@ -147,6 +147,8 @@ Devin 通过 `devin acp` 在本机运行，不是云端 Devin VM。先运行 `de
 
 安装受支持的 Node.js 版本（`>=22.19 <23` 或 `>=24 <27`），并运行 `npm install --global @minimax-ai/code@latest`。全局 npm 安装会把 `mcode` 放进 npm 的全局可执行目录；`command -v mcode` 或 `Get-Command mcode` 找不到它时，把该目录加入 `PATH`。然后运行 `mcode login`。模型选择器列出本机 MCode CLI 上报的模型和思考强度（thinking effort）级别，Multica 会把选择应用到会话。该选择器在 0.7.4 上验证过；不上报这些选项的 CLI 会让列表保持为空，而注册该运行时仍然只需要 0.1.2。
 
+指定模型后，Multica 会先核对 MCode 确认的模型，再发送提示词。如果运行在这一步停止，请刷新模型列表并重新选择可用模型。仅在希望使用 CLI 默认模型时清空选择。
+
 </Accordion>
 <Accordion title="Muse Code" id="muse-code">
 

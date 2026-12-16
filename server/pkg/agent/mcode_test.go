@@ -31,16 +31,17 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":%t,"mcpCapabilities":{"http":true,"sse":true}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mcode-session-new"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mcode-session-new","models":{"currentModelId":"minimax/MiniMax-M4"}}}\n' "$id"
       ;;
     *'"method":"session/load"'*)
       printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/set_config_option"'*)
-      printf '{"jsonrpc":"2.0","id":%%s,"result":{"configOptions":[]}}\n' "$id"
+      model=$(printf '%%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"configOptions":[{"id":"model","currentValue":"%%s"}]}}\n' "$id" "${MCODE_ECHO-$model}"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":30},"_meta":{"modelId":"%%s"}}}\n' "$id" "$MCODE_BILLED"
       sleep 0.05
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mcode-session-new","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"MCode completed the task"}}}}\n'
       ;;
@@ -608,6 +609,32 @@ func TestMcodeAppliesThinkingEffortAfterModel(t *testing.T) {
 	}
 }
 
+func TestMcodeEffortCannotResetSelectedModel(t *testing.T) {
+	t.Parallel()
+	// This fake resets the model to M4 on every effort change.
+	bin, requests := writeFakeMcodeACPWithEffort(t)
+	backend, err := New("mcode", Config{ExecutablePath: bin, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := backend.Execute(t.Context(), "run", ExecOptions{
+		Cwd: t.TempDir(), Model: "minimax/DeepSeek-Flash", ThinkingLevel: "high",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range session.Messages {
+	}
+	r := <-session.Result
+	data, err := os.ReadFile(requests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status != "failed" || !strings.Contains(r.Error, "setting effort") || strings.Contains(string(data), "session/prompt") {
+		t.Fatalf("expected failure before prompt, got %+v, requests %s", r, data)
+	}
+}
+
 func TestMcodeOmitsEffortWithoutThinkingLevel(t *testing.T) {
 	t.Parallel()
 	bin, requestsFile := writeFakeMcodeACPWithEffort(t)
@@ -761,56 +788,65 @@ func TestMcodeDiscoveryWaitsForSessionStartup(t *testing.T) {
 	}
 }
 
-// A model id from another runtime was never a choice for MCode — an agent moved
-// here, or a stale manual entry — so the run continues on the CLI default
-// instead of failing on a value the member cannot have meant.
-func TestMcodeForeignModelUsesCLIDefault(t *testing.T) {
+func TestMcodeModelConfirmationAndUsage(t *testing.T) {
 	t.Parallel()
-	bin, requestsFile, _ := writeFakeMcodeACP(t, false)
-	backend, err := New("mcode", Config{
-		ExecutablePath: bin,
-		Logger:         slog.Default(),
-	})
-	if err != nil {
-		t.Fatalf("New(mcode): %v", err)
-	}
-	session, err := backend.Execute(context.Background(), "ship it", ExecOptions{
-		Cwd:   t.TempDir(),
-		Model: "claude-opus-5",
-	})
-	if err != nil {
-		t.Fatalf("Execute: %v", err)
-	}
-	for range session.Messages {
-	}
-	if result := <-session.Result; result.Status != "completed" {
-		t.Fatalf("result = %+v, want the run to continue on the CLI default", result)
-	}
-	requests, err := os.ReadFile(requestsFile)
-	if err != nil {
-		t.Fatalf("read requests: %v", err)
-	}
-	if strings.Contains(string(requests), `"method":"session/set_config_option"`) {
-		t.Fatalf("a foreign model id must not be sent to MCode:\n%s", requests)
-	}
-}
-
-func TestLooksLikeMcodeModelID(t *testing.T) {
-	t.Parallel()
+	const flash = "minimax/DeepSeek-Flash"
 	for _, tc := range []struct {
-		id   string
-		want bool
+		name, requested, echoed, billed, resume, wantUsage string
 	}{
-		{"m:minimax:MiniMax-M4:v:thinking", true},
-		{"m:minimax:MiniMax-M4:v:", true},
-		{"m:custom_provider%3Aminimax-coding:MiniMax-M3:v:thinking", true},
-		{"claude-opus-5", false},
-		{"gpt-5.6-sol", false},
-		{"multica-anthropic/claude/claude-opus-5", false},
+		{"default", "", "", "", "", "MiniMax-M4"},
+		{"selected", flash, flash, "", "", "DeepSeek-Flash"},
+		{"resumed", flash, flash, "", "prior", "DeepSeek-Flash"},
+		{"legacy", "m:minimax:DeepSeek-Flash:v:thinking", "m:minimax:DeepSeek-Flash:v:thinking", "", "", "DeepSeek-Flash"},
+		{"canonicalized", "m:minimax:DeepSeek-Flash:u", flash, "", "", "DeepSeek-Flash"},
+		{"legacy single variant", "m:minimax:DeepSeek-Flash:v:thinking", flash, "", "", "DeepSeek-Flash"},
+		{"escaped", "m:custom%3Aone:org%2Fmodel:v:", "custom:one/org/model#none-thinking", "", "", "org/model"},
+		{"invalid encoding", "m:custom%zz:foo:u", "custom/foo", "", "", ""},
+		{"variant", flash + "#thinking", flash + "#thinking", "", "", "DeepSeek-Flash"},
+		{"turn metadata", flash, flash, "minimax/MiniMax-M4", "", "MiniMax-M4"},
+		{"wrong model", flash, "minimax/MiniMax-M4", "", "", ""},
+		{"wrong provider", flash, "other/DeepSeek-Flash", "", "prior", ""},
+		{"wrong variant", flash + "#thinking", flash + "#none-thinking", "", "", ""},
+		{"unconfirmed", flash, "", "", "", ""},
+		{"invalid", "claude-opus-5", "", "", "", ""},
 	} {
-		if got := looksLikeMcodeModelID(tc.id); got != tc.want {
-			t.Errorf("looksLikeMcodeModelID(%q) = %v, want %v", tc.id, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bin, requests, _ := writeFakeMcodeACP(t, true)
+			backend, err := New("mcode", Config{
+				ExecutablePath: bin,
+				Logger:         slog.Default(),
+				Env:            map[string]string{"MCODE_ECHO": tc.echoed, "MCODE_BILLED": tc.billed},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := backend.Execute(t.Context(), "run", ExecOptions{Cwd: t.TempDir(), Model: tc.requested, ResumeSessionID: tc.resume})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range session.Messages {
+			}
+			r := <-session.Result
+			data, err := os.ReadFile(requests)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := string(data)
+			prompt := strings.Index(raw, `"method":"session/prompt"`)
+			if tc.wantUsage == "" {
+				if r.Status != "failed" || prompt >= 0 || !strings.Contains(r.Error, tc.requested) || r.SessionID != tc.resume || r.ResumeRejected {
+					t.Fatalf("wanted failure before prompt, got %+v, requests %s", r, raw)
+				}
+				return
+			}
+			if r.Status != "completed" || prompt < 0 || len(r.Usage) != 1 || r.Usage[tc.wantUsage].InputTokens != 100 {
+				t.Fatalf("expected usage for %q, got %+v, requests %s", tc.wantUsage, r, raw)
+			}
+			if tc.requested != "" && !strings.Contains(raw[:prompt], `"value":"`+tc.requested+`"`) {
+				t.Fatalf("model not sent before prompt: %s", raw)
+			}
+		})
 	}
 }
 

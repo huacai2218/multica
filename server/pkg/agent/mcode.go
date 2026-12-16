@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
@@ -390,17 +391,19 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		// effort option depends on the model, so the switch response is what
 		// describes the session from here on.
 		stateIsCurrent := true
-		if opts.Model != "" && !looksLikeMcodeModelID(opts.Model) {
-			// A model id from another runtime was never a choice for MCode — an
-			// agent moved here, or a stale manual entry — so the session keeps
-			// the CLI default instead of failing on a value nobody meant here.
-			b.cfg.Logger.Warn("mcode ignoring a model id that is not a MCode model value; using the CLI default", "model", opts.Model)
-		} else if opts.Model != "" {
+		sessionModel := mcodeCurrentModel(sessionOptions)
+		if opts.Model != "" {
 			switched, err := c.request(runCtx, "session/set_config_option", map[string]any{
 				"sessionId": sessionID,
 				"configId":  "model",
 				"value":     opts.Model,
 			})
+			if err == nil {
+				sessionModel = mcodeCurrentModel(switched)
+				if !mcodeModelsMatch(opts.Model, sessionModel) {
+					err = fmt.Errorf("session did not confirm the requested model (reported %q)", sessionModel)
+				}
+			}
 			if err != nil {
 				finalStatus, finalError = mcodeRequestFailure(runCtx, opts.Timeout, "session/set_config_option", err)
 				if finalStatus == "failed" {
@@ -411,7 +414,7 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				if setupFailureWithholdsSessionID(opts) {
 					sessionID = ""
 				}
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				resCh <- Result{Status: finalStatus, Error: finalError, SessionID: sessionID, DurationMs: time.Since(startTime).Milliseconds()}
 				return
 			}
 			if hasACPConfigOptions(switched) {
@@ -420,8 +423,28 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				stateIsCurrent = false
 			}
 		}
-		applyACPEffortOption(runCtx, c.request, "mcode", b.cfg.Logger,
+		// An effort change can return a refreshed selection. Recheck it before
+		// disclosing the prompt to a different model.
+		setEffort := func(ctx context.Context, method string, params any) (json.RawMessage, error) {
+			result, err := c.request(ctx, method, params)
+			if current := mcodeCurrentModel(result); err == nil && current != "" {
+				sessionModel = current
+			}
+			return result, err
+		}
+		applyACPEffortOption(runCtx, setEffort, "mcode", b.cfg.Logger,
 			sessionID, sessionOptions, opts.ThinkingLevel, stateIsCurrent)
+		if opts.Model != "" && !mcodeModelsMatch(opts.Model, sessionModel) {
+			resCh <- Result{
+				Status:     "failed",
+				Error:      fmt.Sprintf("mcode changed model from %q to %q while setting effort", opts.Model, sessionModel),
+				SessionID:  opts.ResumeSessionID,
+				DurationMs: time.Since(startTime).Milliseconds(),
+			}
+			return
+		}
+		b.cfg.Logger.Info("mcode session model", "requested", opts.Model, "current", sessionModel)
+		usageModel := mcodeUsageModel(sessionModel)
 		streamingCurrentTurn.Store(true)
 		// Steering opens only once the prompt is on the wire and closes as
 		// soon as it answers, so a supplement can never target setup or a
@@ -447,6 +470,13 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			select {
 			case result := <-promptDone:
 				c.mergeUsage(result.usage)
+				if result.modelID != "" {
+					billed := mcodeUsageModel(result.modelID)
+					if billed != usageModel && usageModel != "unknown" {
+						b.cfg.Logger.Warn("mcode reported a different model for the turn", "session_model", sessionModel, "turn_model", result.modelID)
+					}
+					usageModel = billed
+				}
 				promptStopReason = result.stopReason
 				if result.stopReason == "cancelled" {
 					finalStatus = "aborted"
@@ -476,7 +506,7 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		finalStatus, finalError = failACPRunOnStopReason("mcode", finalStatus, finalError, promptStopReason)
 		var usage map[string]TokenUsage
 		if accumulated := c.accumulatedUsage(); acpUsagePresent(accumulated) {
-			usage = map[string]TokenUsage{"unknown": accumulated}
+			usage = map[string]TokenUsage{usageModel: accumulated}
 		}
 		resCh <- Result{
 			Status:         finalStatus,
@@ -497,11 +527,72 @@ func (b *mcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 	return session, nil
 }
 
-// looksLikeMcodeModelID reports whether a model string can be a MCode model
-// config value. Those are `m:<provider>:<model>:v:<variant>`; anything else
-// belongs to another runtime.
-func looksLikeMcodeModelID(model string) bool {
-	return strings.HasPrefix(model, "m:")
+func mcodeCurrentModel(result json.RawMessage) string {
+	if value, ok := acpConfigOptionCurrentValue(result, "model"); ok {
+		return value
+	}
+	return extractACPCurrentModelID(result)
+}
+
+// MCode 0.8.3+ returns provider/model[#variant] even when the request
+// used an older, percent-encoded m:provider:model:v:variant or :u ID.
+type mcodeModel struct {
+	provider, name, variant string
+}
+
+func parseMcodeModel(id string) (mcodeModel, bool) {
+	var m mcodeModel
+	if strings.HasPrefix(id, "m:") {
+		parts := strings.Split(id, ":")
+		if !(len(parts) == 4 && parts[3] == "u" || len(parts) == 5 && parts[3] == "v") {
+			return m, false
+		}
+		provider, err1 := url.PathUnescape(parts[1])
+		name, err2 := url.PathUnescape(parts[2])
+		if err1 != nil || err2 != nil {
+			return m, false
+		}
+		m.provider, m.name = provider, name
+		if len(parts) == 5 {
+			variant, err := url.PathUnescape(parts[4])
+			if err != nil {
+				return m, false
+			}
+			if variant == "" {
+				variant = "none-thinking"
+			}
+			m.variant = variant
+		}
+	} else {
+		base, variant, hasVariant := strings.Cut(id, "#")
+		if hasVariant && variant == "" {
+			return m, false
+		}
+		m.provider, m.name, _ = strings.Cut(base, "/")
+		m.variant = variant
+	}
+	return m, m.provider != "" && m.name != ""
+}
+
+func mcodeModelsMatch(requested, current string) bool {
+	want, ok := parseMcodeModel(requested)
+	got, valid := parseMcodeModel(current)
+	if !ok || !valid || want.provider != got.provider || want.name != got.name {
+		return false
+	}
+	// Single-variant models lose the old suffix in the current catalog.
+	return want.variant == got.variant || want.variant == "" ||
+		(strings.HasPrefix(requested, "m:") && !strings.HasPrefix(current, "m:") && got.variant == "")
+}
+
+func mcodeUsageModel(id string) string {
+	if m, ok := parseMcodeModel(id); ok {
+		return m.name
+	}
+	if id != "" && !strings.HasPrefix(id, "m:") && !strings.ContainsAny(id, "/#") {
+		return id
+	}
+	return "unknown"
 }
 
 func mcodeLoadSessionSupported(result json.RawMessage) bool {
