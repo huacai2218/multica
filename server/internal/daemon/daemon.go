@@ -182,8 +182,36 @@ func taskScopedAuthToken(task Task) (string, error) {
 }
 
 // taskMessageFlushInterval bounds how often live transcript chunks are batched
-// to the server. First visible output still flushes immediately via firstVisible.
+// to the server. First visible output still flushes immediately. It is the
+// interval every run starts with and keeps against a server that does not set
+// one; a newer server answers each batch with the interval it wants for the
+// run, longer for a run nobody is reading (MUL-11279).
 var taskMessageFlushInterval = 150 * time.Millisecond
+
+const (
+	// The bounds on a server-set interval: a misconfigured server can make a
+	// daemon neither report faster than its own default nor hold a transcript
+	// back for long.
+	minTaskMessageFlushInterval = 150 * time.Millisecond
+	maxTaskMessageFlushInterval = 10 * time.Second
+	// taskMessageFrameMaxBytes seals a text or thinking frame and flushes it
+	// early, so a long interval cannot grow one row or one request without
+	// bound.
+	taskMessageFrameMaxBytes = 32 << 10
+	// taskMessageReportAttempts is how many flushes in a row may fail with a
+	// retryable error before their messages are dropped. Each flush carries
+	// everything the failed ones did, under the same idempotency keys.
+	taskMessageReportAttempts = 3
+)
+
+// clampTaskMessageFlushInterval bounds a server-set interval; a server that
+// sets none (0) leaves the current one in place.
+func clampTaskMessageFlushInterval(next, current time.Duration) time.Duration {
+	if next <= 0 {
+		return current
+	}
+	return min(max(next, minTaskMessageFlushInterval), maxTaskMessageFlushInterval)
+}
 
 func taskMulticaEnvironment(task Task, provider, agentName, token, configRoot, workspacesRoot, serverURL string, healthPort, slot int, tempDir string) map[string]string {
 	env := map[string]string{
@@ -8777,7 +8805,7 @@ func (d *Daemon) reportTaskNotice(ctx context.Context, taskID, notice string, ms
 	}
 	reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := d.client.ReportTaskMessages(reportCtx, taskID, []TaskMessageData{message}); err != nil {
+	if _, err := d.client.ReportTaskMessages(reportCtx, taskID, []TaskMessageData{message}, 0); err != nil {
 		taskLog.Warn("failed to report task notice", "error", err)
 	}
 }
@@ -8921,6 +8949,26 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	if !ok {
 		return TaskResult{}, fmt.Errorf("no agent configured for provider %q", provider)
+	}
+
+	// Multica's own MCP servers (Connected Apps, plugin hooks) go only to a
+	// runtime that can load them; see managed_mcp.go. Decided here, before the
+	// brief is written, with the launch facts the backend itself decides on.
+	var mcpProbeEnv map[string]string
+	var mcpProbeArgs []string
+	if task.Agent != nil {
+		mcpProbeEnv = sanitizeAgentEnv(task.Agent.CustomEnv)
+		mcpProbeArgs = task.Agent.CustomArgs
+	}
+	loadsManagedMcp := agent.LoadsManagedMcp(provider, agent.Config{
+		ExecutablePath: entry.Path,
+		LaunchPrefix:   profileFixedArgs,
+		CLIVersion:     resolvedVersion,
+		Env:            mcpProbeEnv,
+		BuiltinRuntime: !usesCustomProfileCommand,
+	}, agent.ExecOptions{CustomArgs: mcpProbeArgs})
+	if !loadsManagedMcp {
+		task.ConnectedApps = markAppsWithoutManagedMcp(task.ConnectedApps)
 	}
 
 	stopPrepareLease := d.startTaskPrepareLeaseExtender(prepareCtx, task, taskLog)
@@ -9119,8 +9167,13 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// failing the task: an agent that cannot reach a plugin should still work
 	// on the issue, which is the same rule that makes a failing tool call a
 	// tool error rather than a task error.
+	pluginHookTools := task.PluginHookTools
+	if !loadsManagedMcp && len(pluginHookTools) > 0 {
+		taskLog.Info("plugin hook tools skipped: runtime cannot load Multica-managed MCP", "provider", provider)
+		pluginHookTools = nil
+	}
 	pluginHookConfig, pluginHookServer, pluginHookErr := startTaskPluginHookMCP(
-		ctx, task.ID, task.PluginHookTools,
+		ctx, task.ID, pluginHookTools,
 		func(callCtx context.Context, taskID, installationID, hookKey string, input json.RawMessage) (json.RawMessage, error) {
 			return d.client.InvokeAgentPluginHook(callCtx, task.RemoteMCPDaemonToken, taskID, installationID, hookKey, input)
 		},
@@ -9160,6 +9213,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	if task.Agent != nil {
 		agentMcpConfig = task.Agent.McpConfig
+		if !loadsManagedMcp && task.Agent.AppsOverlayMerged {
+			// Before the runtime merge: with nothing of the user's left, the
+			// run must inherit the runtime's own configuration untouched.
+			agentMcpConfig = task.Agent.McpConfigWithoutApps
+			taskLog.Info("mcp_config: left out the Connected Apps servers; the runtime cannot load them", "provider", provider)
+		}
 		effectiveMcpConfig = agentMcpConfig
 		if merged, mergeErr := mergeRuntimeAndAgentMcpConfig(provider, resolvedVersion, agentMcpConfig, sanitizeAgentEnv(task.Agent.CustomEnv)); mergeErr != nil {
 			taskLog.Warn("mcp_config: runtime merge failed; using agent configuration only",
@@ -10721,6 +10780,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		// mutually exclusive by provider, so they cannot stack.
 		errMsg = annotateHermesProviderUnconfigured(errMsg, provider, env.HermesHome != "")
 		errMsg = annotateCodexRetiredCompaction(errMsg, provider)
+		if result.QuotaRefusedModel != "" && len(usageEntries) == 0 && tools == 0 && failureReason == taskfailure.ReasonAgentProviderQuotaLimit.String() {
+			usageEntries = []TaskUsageEntry{{Provider: provider, Model: result.QuotaRefusedModel, QuotaRefused: true}}
+		}
 		return TaskResult{
 			Status:             "blocked",
 			Comment:            errMsg,
@@ -10931,6 +10993,9 @@ func mergeWorktreeRepairResult(original agent.Result, originalTools int32, repai
 }
 
 func reconcileFreshRetryResult(first agent.Result, firstUsage map[string]agent.TokenUsage, firstTools int32, retry agent.Result, retryTools int32, retryErr error) (agent.Result, int32) {
+	// Evidence from one attempt cannot establish zero usage for the whole run.
+	first.QuotaRefusedModel = ""
+	retry.QuotaRefusedModel = ""
 	switch {
 	case retryErr != nil:
 		first.Usage = firstUsage
@@ -11261,6 +11326,17 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 			pendingAt = time.Time{}
 		}
 
+		// flushSoon asks the reporter for a flush ahead of the next tick. It is
+		// buffered and never blocks, so the drain loop keeps going while the
+		// reporter is busy; requests made meanwhile collapse into one flush.
+		flushSoon := make(chan struct{}, 1)
+		requestFlush := func() {
+			select {
+			case flushSoon <- struct{}{}:
+			default:
+			}
+		}
+
 		appendPending := func(messageType, content string, observedAt time.Time) {
 			if content == "" {
 				return
@@ -11275,54 +11351,87 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 				pendingAt = observedAt
 			}
 			pendingContent.WriteString(content)
+			if pendingContent.Len() >= taskMessageFrameMaxBytes {
+				sealPendingLocked()
+				requestFlush()
+			}
 		}
 
+		// Only one flush runs at a time: the reporter goroutine below runs
+		// them until done, and the final one waits for it to exit. So these
+		// need no lock.
+		flushInterval := taskMessageFlushInterval
+		failedFlushes := 0
 		flush := func() {
 			mu.Lock()
 			sealPendingLocked()
 			toSend := batch
 			batch = nil
 			mu.Unlock()
-
-			if len(toSend) > 0 {
-				sendCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if err := d.client.ReportTaskMessages(sendCtx, taskID, toSend); err != nil {
-					taskLog.Debug("failed to report task messages", "error", err)
-				} else {
-					taskLog.Debug("reported task messages", "count", len(toSend), "last_seq", toSend[len(toSend)-1].Seq)
-				}
-				cancel()
+			if len(toSend) == 0 {
+				return
 			}
+			for i := range toSend {
+				if toSend[i].IdempotencyKey == "" {
+					// UUIDv7, so the server's ids for these rows stay time
+					// ordered.
+					toSend[i].IdempotencyKey = uuid.Must(uuid.NewV7()).String()
+				}
+			}
+
+			sendCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			next, err := d.client.ReportTaskMessages(sendCtx, taskID, toSend, flushInterval)
+			cancel()
+			if err != nil {
+				failedFlushes++
+				if isTransientError(err) && failedFlushes < taskMessageReportAttempts {
+					// Put them back ahead of anything sealed since: their seqs
+					// are lower, and their keys keep a batch the server did
+					// commit from being stored twice.
+					mu.Lock()
+					batch = append(toSend, batch...)
+					mu.Unlock()
+					taskLog.Debug("failed to report task messages; retrying with the next flush", "error", err, "count", len(toSend))
+					return
+				}
+				failedFlushes = 0
+				taskLog.Warn("dropped task messages the server did not accept", "error", err, "count", len(toSend))
+				return
+			}
+			failedFlushes = 0
+			flushInterval = clampTaskMessageFlushInterval(next, flushInterval)
+			taskLog.Debug("reported task messages", "count", len(toSend), "last_seq", toSend[len(toSend)-1].Seq)
 		}
 
-		ticker := time.NewTicker(taskMessageFlushInterval)
+		ticker := time.NewTicker(flushInterval)
 		defer ticker.Stop()
 
 		done := make(chan struct{})
 		tickerDone := make(chan struct{})
-		firstVisible := make(chan struct{}, 1)
 		go func() {
 			defer close(tickerDone)
+			current := flushInterval
 			for {
 				select {
 				case <-ticker.C:
-					flush()
-				case <-firstVisible:
-					flush()
+				case <-flushSoon:
 				case <-done:
 					return
+				}
+				flush()
+				if flushInterval != current {
+					current = flushInterval
+					ticker.Reset(current)
+					taskLog.Debug("task message flush interval changed", "interval", current)
 				}
 			}
 		}()
 		// The periodic flush bounds request rate for the rest of the transcript,
-		// but making the first visible event wait for its next 500 ms edge adds
-		// pure presentation latency. Signal at most once per execution; a buffered
-		// channel keeps the drain loop non-blocking while the reporter is busy.
+		// but making the first visible event wait for its next tick adds pure
+		// presentation latency. Signal at most once per execution.
 		var firstVisibleOnce sync.Once
 		flushFirstVisible := func() {
-			firstVisibleOnce.Do(func() {
-				firstVisible <- struct{}{}
-			})
+			firstVisibleOnce.Do(requestFlush)
 		}
 
 		var sessionPinned atomic.Bool
@@ -11486,6 +11595,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		// signalled that the transcript tail was persisted.
 		<-tickerDone
 		flush()
+		mu.Lock()
+		if len(batch) > 0 {
+			// The last flush failed with a retryable error and nothing
+			// follows it.
+			taskLog.Warn("dropped task messages the server did not accept before the run ended", "count", len(batch))
+		}
+		mu.Unlock()
 	}()
 
 	// waitForDrain blocks until the drain goroutine has flushed the transcript
