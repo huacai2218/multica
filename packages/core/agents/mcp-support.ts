@@ -9,6 +9,7 @@
 // whether a run gets Multica's own MCP servers (Connected Apps, plugin hooks);
 // a Go test fails when the two drift apart.
 const MCP_SUPPORTED_PROVIDERS = new Set([
+  "antigravity",
   "claude",
   "codebuddy",
   "codearts",
@@ -38,4 +39,17 @@ const MCP_SUPPORTED_PROVIDERS = new Set([
 export function providerSupportsMcpConfig(provider: string | undefined | null): boolean {
   if (!provider) return false;
   return MCP_SUPPORTED_PROVIDERS.has(provider);
+}
+
+/**
+ * Whether a server in the runtime's own MCP configuration beats a
+ * same-named Multica server. Antigravity always loads
+ * ~/.gemini/config/mcp_config.json, and its entry wins the clash: the run uses
+ * it and the daemon posts a warning. For every other provider the Multica
+ * server overrides the runtime one.
+ */
+export function providerRuntimeMcpWinsNameClash(
+  provider: string | undefined | null,
+): boolean {
+  return provider === "antigravity";
 }
